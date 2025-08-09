@@ -1,0 +1,1132 @@
+<html lang="en"><head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Nicole's Cleaning Service - Business Overview</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            background: #f6f8fa;
+            color: #24292f;
+            line-height: 1.5;
+        }
+        
+        .header {
+            background: #2563eb;
+            color: white;
+            padding: 12px 0;
+            border-bottom: 1px solid #e1e5e9;
+        }
+        
+        .header-content {
+            max-width: 1300px;
+            margin: 0 auto;
+            padding: 0 24px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        
+        .logo {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            font-weight: 600;
+            font-size: 20px;
+        }
+        
+        .logo-badge {
+            background: #00b4d8;
+            color: white;
+            width: 32px;
+            height: 32px;
+            border-radius: 6px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: bold;
+            font-size: 14px;
+        }
+        
+        .user-info {
+            font-size: 14px;
+            color: #bfdbfe;
+        }
+        
+        .main-container {
+            max-width: 1300px;
+            margin: 0 auto;
+            padding: 24px;
+        }
+        
+        .page-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 24px;
+        }
+        
+        .page-title {
+            font-size: 24px;
+            font-weight: 600;
+            color: #1f2937;
+        }
+        
+        .customise-btn {
+            background: #f9fafb;
+            border: 1px solid #d1d5db;
+            color: #374151;
+            padding: 8px 16px;
+            border-radius: 6px;
+            font-size: 14px;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        
+        .top-cards {
+            display: grid;
+            grid-template-columns: 1fr 1fr 1fr;
+            gap: 16px;
+            margin-bottom: 24px;
+        }
+        
+        .card {
+            background: white;
+            border: 1px solid #e5e7eb;
+            border-radius: 8px;
+            padding: 20px;
+            position: relative;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }
+        
+        .card:hover {
+            border-color: #3b82f6;
+            box-shadow: 0 4px 6px rgba(59, 130, 246, 0.1);
+        }
+        
+        .card-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: flex-start;
+            margin-bottom: 16px;
+        }
+        
+        .card-title {
+            font-size: 16px;
+            font-weight: 600;
+            color: #1f2937;
+        }
+        
+        .card-subtitle {
+            font-size: 12px;
+            color: #6b7280;
+            margin-top: 2px;
+        }
+        
+        .insight-bulb {
+            width: 24px;
+            height: 24px;
+            background: linear-gradient(45deg, #f59e0b, #f97316);
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 12px;
+            cursor: pointer;
+            animation: pulse 2s infinite;
+            transition: all 0.2s ease;
+        }
+        
+        .insight-bulb:hover {
+            transform: scale(1.1);
+            box-shadow: 0 4px 8px rgba(245, 158, 11, 0.4);
+        }
+        
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.7; }
+        }
+        
+        .card-stats {
+            display: flex;
+            align-items: baseline;
+            gap: 16px;
+            margin-bottom: 16px;
+        }
+        
+        .main-stat {
+            font-size: 24px;
+            font-weight: 600;
+            color: #1f2937;
+        }
+        
+        .sub-stat {
+            font-size: 24px;
+            font-weight: 600;
+        }
+        
+        .positive { color: #059669; }
+        .negative { color: #dc2626; }
+        .neutral { color: #6b7280; }
+        
+        .card-details {
+            font-size: 14px;
+            color: #6b7280;
+            margin-bottom: 16px;
+        }
+        
+        .bottom-section {
+            display: grid;
+            grid-template-columns: 1fr 1fr 1fr;
+            gap: 16px;
+        }
+        
+        .tasks-card .task-item {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 12px 0;
+            border-bottom: 1px solid #f3f4f6;
+            cursor: pointer;
+        }
+        
+        .task-number {
+            background: #f59e0b;
+            color: white;
+            width: 24px;
+            height: 24px;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 12px;
+            font-weight: bold;
+        }
+        
+        .task-desc {
+            flex: 1;
+            margin-left: 12px;
+            font-size: 14px;
+            color: #374151;
+        }
+        
+        .chart-placeholder {
+            height: 120px;
+            background: #f9fafb;
+            border: 1px solid #e5e7eb;
+            border-radius: 6px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #6b7280;
+            margin: 12px 0;
+            font-size: 12px;
+        }
+        
+        /* JAX Chat Modal */
+        .jax-modal {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background: rgba(0, 0, 0, 0.6);
+            display: none;
+            align-items: center;
+            justify-content: center;
+            z-index: 1000;
+            backdrop-filter: blur(4px);
+        }
+        
+        .jax-chat {
+            background: white;
+            border-radius: 12px;
+            width: 90%;
+            max-width: 600px;
+            max-height: 80vh;
+            display: flex;
+            flex-direction: column;
+            box-shadow: 0 20px 40px rgba(0, 0, 0, 0.3);
+            overflow: hidden;
+        }
+        
+        .jax-header {
+            background: linear-gradient(135deg, #1e40af 0%, #3730a3 100%);
+            color: white;
+            padding: 20px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        
+        .jax-title {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+        
+        .jax-avatar {
+            width: 36px;
+            height: 36px;
+            background: rgba(255, 255, 255, 0.2);
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-weight: bold;
+            font-size: 14px;
+        }
+        
+        .close-btn {
+            background: none;
+            border: none;
+            color: white;
+            font-size: 24px;
+            cursor: pointer;
+            padding: 4px;
+            border-radius: 4px;
+        }
+        
+        .close-btn:hover {
+            background: rgba(255, 255, 255, 0.1);
+        }
+        
+        .jax-content {
+            flex: 1;
+            padding: 24px;
+            overflow-y: auto;
+            max-height: 400px;
+        }
+        
+        .chat-message {
+            margin-bottom: 20px;
+            animation: fadeInUp 0.4s ease;
+        }
+        
+        .message-header {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 8px;
+        }
+        
+        .jax-badge {
+            background: #3b82f6;
+            color: white;
+            padding: 2px 8px;
+            border-radius: 4px;
+            font-size: 11px;
+            font-weight: bold;
+        }
+        
+        .insight-type-badge {
+            background: #f3f4f6;
+            color: #6b7280;
+            padding: 2px 8px;
+            border-radius: 4px;
+            font-size: 11px;
+            font-weight: 500;
+            text-transform: uppercase;
+        }
+        
+        .insight-type-badge.descriptive { background: #dbeafe; color: #1d4ed8; }
+        .insight-type-badge.diagnostic { background: #fef3c7; color: #92400e; }
+        .insight-type-badge.predictive { background: #f3e8ff; color: #7c3aed; }
+        .insight-type-badge.prescriptive { background: #d1fae5; color: #059669; }
+        
+        .message-content {
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 8px;
+            padding: 16px;
+            font-size: 14px;
+            line-height: 1.5;
+        }
+        
+        .follow-up-actions {
+            display: flex;
+            gap: 8px;
+            margin-top: 16px;
+            flex-wrap: wrap;
+        }
+        
+        .follow-up-btn {
+            background: #3b82f6;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 6px;
+            font-size: 13px;
+            cursor: pointer;
+            font-weight: 500;
+            transition: all 0.2s ease;
+        }
+        
+        .follow-up-btn:hover {
+            background: #2563eb;
+            transform: translateY(-1px);
+        }
+        
+        .follow-up-btn.secondary {
+            background: #f3f4f6;
+            color: #6b7280;
+        }
+        
+        .follow-up-btn.secondary:hover {
+            background: #e5e7eb;
+        }
+        
+        .typing-indicator {
+            display: none;
+            align-items: center;
+            gap: 8px;
+            margin: 16px 0;
+            color: #6b7280;
+            font-size: 13px;
+        }
+        
+        .typing-dots {
+            display: flex;
+            gap: 4px;
+        }
+        
+        .typing-dot {
+            width: 6px;
+            height: 6px;
+            background: #6b7280;
+            border-radius: 50%;
+            animation: typing 1.4s infinite ease-in-out;
+        }
+        
+        .typing-dot:nth-child(2) { animation-delay: 0.2s; }
+        .typing-dot:nth-child(3) { animation-delay: 0.4s; }
+        
+        @keyframes typing {
+            0%, 60%, 100% { transform: scale(0.8); opacity: 0.5; }
+            30% { transform: scale(1); opacity: 1; }
+        }
+        
+        @keyframes fadeInUp {
+            from {
+                opacity: 0;
+                transform: translateY(20px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+        
+        .download-btn {
+            position: fixed;
+            bottom: 30px;
+            right: 30px;
+            background: linear-gradient(45deg, #3b82f6, #1d4ed8);
+            color: white;
+            border: none;
+            width: 56px;
+            height: 56px;
+            border-radius: 50%;
+            font-size: 20px;
+            cursor: pointer;
+            box-shadow: 0 4px 12px rgba(59, 130, 246, 0.4);
+            transition: all 0.3s ease;
+        }
+        
+        .download-btn:hover {
+            transform: scale(1.1);
+        }
+        
+        @media (max-width: 1024px) {
+            .top-cards {
+                grid-template-columns: 1fr;
+            }
+            
+            .bottom-section {
+                grid-template-columns: 1fr;
+            }
+            
+            .jax-chat {
+                width: 95%;
+                max-height: 90vh;
+            }
+        }
+    </style>
+</head>
+<body id="artifacts-component-root-html">
+    <header class="header">
+        <div class="header-content">
+            <div class="logo">
+                <div class="logo-badge">NC</div>
+                Nicole's Cleaning Service
+            </div>
+            <div class="user-info">
+                Last login: 2 hours ago from Melbourne, Australia
+            </div>
+        </div>
+    </header>
+    
+    <div class="main-container">
+        <div class="page-header">
+            <h1 class="page-title">Business overview</h1>
+            <button class="customise-btn">
+                ⚙️ Customise
+            </button>
+        </div>
+        
+        <div class="top-cards">
+            <div class="card">
+                <div class="card-header">
+                    <div>
+                        <div class="card-title">Business Account</div>
+                        <div class="card-subtitle">01-2341-7834521-15</div>
+                    </div>
+                </div>
+                <div class="card-stats">
+                    <div class="main-stat">15</div>
+                    <div class="sub-stat neutral">845.50</div>
+                </div>
+                <div class="card-details">
+                    Items to reconcile&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Balance mismatch
+                    <br>Balance in Xero&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;28,450.75
+                    <br>Statement balance (1 Dec)&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;27,605.25
+                </div>
+            </div>
+            
+            <div class="card">
+                <div class="card-header">
+                    <div>
+                        <div class="card-title">Savings Account</div>
+                        <div class="card-subtitle">01-2341-7834521-31</div>
+                    </div>
+                </div>
+                <div class="card-stats">
+                    <div class="main-stat positive">Reconciled</div>
+                    <div class="sub-stat neutral">0.00</div>
+                </div>
+                <div class="card-details">
+                    Balance mismatch
+                    <br>Balance in Xero&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;15,200.00
+                    <br>Statement balance (1 Dec)&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;15,200.00
+                </div>
+            </div>
+            
+            <div class="card">
+                <div class="card-header">
+                    <div>
+                        <div class="card-title">Tasks</div>
+                    </div>
+                </div>
+                <div class="task-item">
+                    <div class="task-number">15</div>
+                    <div class="task-desc">Items to reconcile<br><small>Business Account</small></div>
+                    <div class="task-arrow">→</div>
+                </div>
+                <div class="task-item">
+                    <div class="task-number">8</div>
+                    <div class="task-desc">Overdue Invoices</div>
+                    <div class="task-arrow">→</div>
+                </div>
+                <div class="task-item">
+                    <div class="task-number">3</div>
+                    <div class="task-desc">Overdue bills</div>
+                    <div class="task-arrow">→</div>
+                </div>
+            </div>
+        </div>
+        
+        <div class="bottom-section">
+            <div class="card" onclick="openJAXInsight('invoices')">
+                <div class="card-header">
+                    <div>
+                        <div class="card-title">Invoices owed to you</div>
+                    </div>
+                    <div class="insight-bulb" title="Click for insights">💡</div>
+                </div>
+                <div class="card-stats">
+                    <div class="main-stat">$48,500</div>
+                    <div class="sub-stat negative">$12,200</div>
+                </div>
+                <div class="card-details">
+                    18 awaiting payment&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;8 of 18 overdue
+                </div>
+                <div class="chart-placeholder">📊 Invoice trends showing $12,200 increase this week</div>
+            </div>
+            
+            <div class="card" onclick="openJAXInsight('bills')">
+                <div class="card-header">
+                    <div>
+                        <div class="card-title">Bills to pay</div>
+                    </div>
+                    <div class="insight-bulb" title="Click for insights">💡</div>
+                </div>
+                <div class="card-stats">
+                    <div class="main-stat">$22,800</div>
+                    <div class="sub-stat negative">$3,200</div>
+                </div>
+                <div class="card-details">
+                    12 awaiting payment&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;3 of 12 overdue
+                </div>
+                <div class="chart-placeholder">📊 Bills payment schedule</div>
+            </div>
+            
+            <div class="card" onclick="openJAXInsight('cash')">
+                <div class="card-header">
+                    <div>
+                        <div class="card-title">Cash Flow Forecast</div>
+                    </div>
+                    <div class="insight-bulb" title="Click for insights">💡</div>
+                </div>
+                <div class="card-stats">
+                    <div class="main-stat">$43,650</div>
+                </div>
+                <div class="card-details">
+                    Current cash position
+                    <br>Projected next month: $38,200
+                    <br>Based on payment trends
+                </div>
+                <div class="chart-placeholder">📊 30-day cash flow projection</div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- JAX Chat Modal -->
+    <div class="jax-modal" id="jaxModal">
+        <div class="jax-chat">
+            <div class="jax-header">
+                <div class="jax-title">
+                    <div class="jax-avatar">JAX</div>
+                    <div>
+                        <h3>Insights Agent</h3>
+                        <p style="font-size: 12px; opacity: 0.9;">Context-aware business intelligence</p>
+                    </div>
+                </div>
+                <button class="close-btn" onclick="closeJAX()">×</button>
+            </div>
+            <div class="jax-content" id="jaxContent">
+                <!-- Chat messages will be inserted here -->
+            </div>
+            <div class="typing-indicator" id="typingIndicator">
+                <div class="typing-dots">
+                    <div class="typing-dot"></div>
+                    <div class="typing-dot"></div>
+                    <div class="typing-dot"></div>
+                </div>
+                <span>JAX is analyzing your data...</span>
+            </div>
+        </div>
+    </div>
+    
+    <button class="download-btn" onclick="downloadDemo()" title="Download Demo">
+        ⬇️
+    </button>
+    
+    <script>
+        const insights = {
+            invoices: [
+                {
+                    type: 'descriptive',
+                    content: 'Your overdue invoices increased by $12,200 this week, totaling $48,500. This represents 8 of your 18 outstanding invoices.'
+                },
+                {
+                    type: 'diagnostic', 
+                    content: 'The increase is concentrated in 3 customers: Green Office Solutions ($4,200, 15 days overdue), City Hotel Group ($3,800, 8 days), and Downtown Retail ($4,200, 22 days overdue).'
+                },
+                {
+                    type: 'predictive',
+                    content: 'If current payment patterns continue, your cash balance will drop below $35,000 in 3 weeks, potentially affecting your ability to cover weekly payroll of $8,500.'
+                },
+                {
+                    type: 'prescriptive',
+                    content: 'I recommend sending personalized email reminders to all 3 customers and offering a 2% early payment discount to accelerate collection by an estimated 5-7 days.'
+                }
+            ],
+            bills: [
+                {
+                    type: 'descriptive',
+                    content: 'You have $22,800 in outstanding bills with $3,200 overdue across 3 suppliers.'
+                },
+                {
+                    type: 'predictive',
+                    content: 'Based on supplier payment terms, paying your bills within 5 days could secure early payment discounts worth $285.'
+                }
+            ],
+            cash: [
+                {
+                    type: 'predictive',
+                    content: 'Your cash flow projection shows a dip to $38,200 next month due to seasonal cleaning demand patterns and pending invoice collections.'
+                },
+                {
+                    type: 'prescriptive',
+                    content: 'Collecting just 60% of your overdue invoices would improve your cash position by $7,320 and keep you above your $40,000 comfort threshold.'
+                }
+            ]
+        };
+        
+        const followUps = {
+            invoices: [
+                { text: 'Send email reminders to all 3 customers', action: 'send-reminders' },
+                { text: 'Show me detailed aging report', action: 'aging-report' },
+                { text: 'Apply early payment discount offer', action: 'early-discount' }
+            ],
+            bills: [
+                { text: 'Calculate exact early payment savings', action: 'payment-savings' },
+                { text: 'Schedule payments for discounts', action: 'schedule-payments' }
+            ],
+            cash: [
+                { text: 'Create collection strategy for overdue invoices', action: 'collection-strategy' },
+                { text: 'Show me seasonal cash flow patterns', action: 'seasonal-patterns' }
+            ]
+        };
+        
+        function openJAXInsight(type) {
+            const modal = document.getElementById('jaxModal');
+            const content = document.getElementById('jaxContent');
+            const typing = document.getElementById('typingIndicator');
+            
+            modal.style.display = 'flex';
+            content.innerHTML = '';
+            typing.style.display = 'flex';
+            
+            // Simulate thinking time
+            setTimeout(() => {
+                typing.style.display = 'none';
+                showInsights(type);
+            }, 1500);
+        }
+        
+        function showInsights(type) {
+            const content = document.getElementById('jaxContent');
+            const insightList = insights[type];
+            const actions = followUps[type];
+            
+            let html = '';
+            
+            // Show top 2 insights for the type
+            const topInsights = insightList.slice(0, 2);
+            
+            topInsights.forEach((insight, index) => {
+                html += `
+                    <div class="chat-message">
+                        <div class="message-header">
+                            <span class="jax-badge">JAX</span>
+                            <span class="insight-type-badge ${insight.type}">${insight.type}</span>
+                        </div>
+                        <div class="message-content">
+                            ${insight.content}
+                        </div>
+                    </div>
+                `;
+            });
+            
+            // Add follow-up actions
+            if (actions) {
+                html += `
+                    <div class="chat-message">
+                        <div class="message-header">
+                            <span class="jax-badge">JAX</span>
+                            <span class="insight-type-badge prescriptive">recommended actions</span>
+                        </div>
+                        <div class="message-content">
+                            What would you like to do next?
+                            <div class="follow-up-actions">
+                                ${actions.map(action => 
+                                    `<button class="follow-up-btn" onclick="handleFollowUp('${action.action}', '${type}')">${action.text}</button>`
+                                ).join('')}
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }
+            
+            content.innerHTML = html;
+            content.scrollTop = content.scrollHeight;
+        }
+        
+        function handleFollowUp(action, context) {
+            const content = document.getElementById('jaxContent');
+            const typing = document.getElementById('typingIndicator');
+            
+            // Show user's choice
+            const userMessage = `
+                <div class="chat-message">
+                    <div class="message-header">
+                        <span style="background: #10b981; color: white; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: bold;">YOU</span>
+                    </div>
+                    <div class="message-content" style="background: #ecfdf5; border-color: #d1fae5;">
+                        ${getActionText(action)}
+                    </div>
+                </div>
+            `;
+            
+            content.innerHTML += userMessage;
+            content.scrollTop = content.scrollHeight;
+            
+            // Show typing
+            typing.style.display = 'flex';
+            
+            // Generate JAX response
+            setTimeout(() => {
+                typing.style.display = 'none';
+                const response = generateFollowUpResponse(action, context);
+                content.innerHTML += response;
+                content.scrollTop = content.scrollHeight;
+            }, 1200);
+        }
+        
+        function getActionText(action) {
+            const actionTexts = {
+                'send-reminders': 'Send email reminders to all 3 customers',
+                'aging-report': 'Show me detailed aging report',
+                'early-discount': 'Apply early payment discount offer',
+                'payment-savings': 'Calculate exact early payment savings',
+                'schedule-payments': 'Schedule payments for discounts',
+                'collection-strategy': 'Create collection strategy for overdue invoices',
+                'seasonal-patterns': 'Show me seasonal cash flow patterns'
+            };
+            return actionTexts[action] || action;
+        }
+        
+        function generateFollowUpResponse(action, context) {
+            const responses = {
+                'send-reminders': `
+                    <div class="chat-message">
+                        <div class="message-header">
+                            <span class="jax-badge">JAX</span>
+                        </div>
+                        <div class="message-content">
+                            I've drafted personalized email reminders for all 3 customers:
+                            <br><br>
+                            <strong>Green Office Solutions</strong> ($4,200, 15 days overdue)<br>
+                            <strong>City Hotel Group</strong> ($3,800, 8 days overdue)<br>
+                            <strong>Downtown Retail</strong> ($4,200, 22 days overdue)<br><br>
+                            Each email mentions their payment history and includes a personalized message based on their typical response patterns.
+                            <div class="follow-up-actions">
+                                <button class="follow-up-btn" onclick="handleFollowUp('send-emails', 'invoices')">Send all 3 emails</button>
+                                <button class="follow-up-btn secondary">Review drafts first</button>
+                            </div>
+                        </div>
+                    </div>
+                `,
+                'payment-savings': `
+                    <div class="chat-message">
+                        <div class="message-header">
+                            <span class="jax-badge">JAX</span>
+                        </div>
+                        <div class="message-content">
+                            Here's your early payment discount breakdown:
+                            <br><br>
+                            🧽 <strong>Cleaning Supplies Co:</strong> $1,850 → Save $37 (2%)<br>
+                            🚐 <strong>Vehicle Maintenance:</strong> $950 → Save $19 (2%)<br>
+                            📱 <strong>Marketing Services:</strong> $400 → Save $12 (3%)<br><br>
+                            <strong>Total Savings: $68</strong> if paid within 5 days<br>
+                            <strong>Annual Impact:</strong> ~$800 in savings
+                            <div class="follow-up-actions">
+                                <button class="follow-up-btn" onclick="handleFollowUp('pay-early', 'bills')">Pay all for discounts</button>
+                                <button class="follow-up-btn secondary">Set up automatic early payments</button>
+                            </div>
+                        </div>
+                    </div>
+                `,
+                'early-discount': `
+                    <div class="chat-message">
+                        <div class="message-header">
+                            <span class="jax-badge">JAX</span>
+                        </div>
+                        <div class="message-content">
+                            I'll add a 2% early payment discount to all 3 overdue invoices:
+                            <br><br>
+                            <strong>Green Office Solutions:</strong> $4,200 → $4,116 (save $84)<br>
+                            <strong>City Hotel Group:</strong> $3,800 → $3,724 (save $76)<br>
+                            <strong>Downtown Retail:</strong> $4,200 → $4,116 (save $84)<br><br>
+                            <strong>Total Potential Savings for Customers:</strong> $244<br>
+                            <strong>Expected Collection Time:</strong> 5-7 days faster
+                            <div class="follow-up-actions">
+                                <button class="follow-up-btn" onclick="handleFollowUp('apply-discounts', 'invoices')">Apply discounts to all invoices</button>
+                                <button class="follow-up-btn secondary">Send discount offer emails</button>
+                            </div>
+                        </div>
+                    </div>
+                `
+            };
+            
+            return responses[action] || `
+                <div class="chat-message">
+                    <div class="message-header">
+                        <span class="jax-badge">JAX</span>
+                    </div>
+                    <div class="message-content">
+                        I'm working on that for you. This would typically show detailed analysis and next steps for: ${action}
+                        <div class="follow-up-actions">
+                            <button class="follow-up-btn secondary">Learn more</button>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+        
+        function closeJAX() {
+            document.getElementById('jaxModal').style.display = 'none';
+        }
+        
+        function downloadDemo() {
+            const content = document.documentElement.outerHTML;
+            const blob = new Blob([content], { type: 'text/html' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'nicole-cleaning-jax-insights.html';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+        }
+        
+        // Close modal when clicking outside
+        document.getElementById('jaxModal').addEventListener('click', function(e) {
+            if (e.target === this) {
+                closeJAX();
+            }
+        });
+        
+        // Escape key to close
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape') {
+                closeJAX();
+            }
+        });
+    </script>
+
+</body></html>
